@@ -60,16 +60,37 @@ pip install pyserial pillow           # pillow optional (PPM fallback)
 | `lock`, `unlock`, `wake` | Screen lock controls |
 | `reboot` | Restart |
 
-Responses are prefixed `[rt] ` so they can be filtered out of normal boot/mesh
-chatter.
+### Tagged transactions
+
+Use the client and remote firmware from the same revision. Bare console commands
+still work, but the client will not send actions to old, untagged firmware.
+Before each command it sends `rt <id> ping` with a fresh 16-digit lowercase hex
+ID and requires both `[rt] <id> DATA pong <uptime_ms>` and `[rt] <id> OK`.
+The action has a different ID. `DATA` is progress; only a matching terminal
+`OK` succeeds. `ERR <reason>` fails, including when another UI job is pending.
+A tap waits for LVGL to sample both press and release. Typing acknowledges
+injection through the keyboard shim, not what a focused widget does with it.
+For a restart, `OK` acknowledges acceptance before reset, not boot completion.
+
+`-w` sets the command deadline including readiness (default 8 seconds); capture
+has its own 20-second deadline. A reset, disconnect or timeout can leave the
+outcome unknown. Inspect state before repeating an operation. No action is
+retried. Calls on one Link are serialized; do not share a port across clients.
 
 ### Input safety
 
-The line reader only consumes input when the first byte is an ASCII letter. A
-companion-protocol frame starts with `<` or a binary command byte, so the phone
-app / serial protocol is never starved. Text commands are not consumed while
-the mesh is in CLI-rescue mode (`<`-prefixed), and the reader never echoes
-binary data back.
+One dispatcher owns USB input. It recognizes `<` plus a little-endian 16-bit
+length at a frame boundary and passes only complete frames to the companion
+reader. It drops oversized frames and discards bad text through CR/LF. A one-
+second idle gap expires incomplete frames and partial text. USB Files and CLI
+rescue take precedence and cancel pending remote work.
+
+Commands are printable ASCII, up to 235 bytes before the tag is added. `type`
+accepts 1–199 printable bytes after one separator, preserving edge spaces.
+Multiline text is not supported. Capture names are 1–64 ASCII letters, digits,
+underscores, hyphens or dots, with no leading dot. `setrf` requires 400–960 MHz,
+an SX1262 bandwidth (7.8, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125, 250 or
+500 kHz), SF 5–12, CR 5–8 and power from −9 dBm to the board maximum.
 
 ### Capture format
 
@@ -82,27 +103,18 @@ a full redraw, then streams a 16-bit BI_BITFIELDS BMP:
 <<<WMEND>>>
 ```
 
-This is the same framing the upstream `scripts/doc/capture.py` uses, so
-existing tooling keeps working. `rt.py` converts to PNG when Pillow is
-installed, otherwise writes a binary PPM.
+The existing WMSHOT frame is unchanged. A tagged `capture begin` precedes it;
+`capture end name=<name> crc32=<8 hex digits>` follows it, then terminal `OK`.
+The CRC-32 covers the entire BMP including row padding. The client checks the
+name, size, RGB565 layout, exact trailer and checksum before saving PNG or PPM.
 
-## Upstream touch points (keep these tiny)
+## Upstream touch points
 
-The fork is designed to rebase onto `ALLFATHER-BV/wadamesh` with no manual
-conflict resolution. Only four upstream files change, each marked with
-`[wadamesh-remote]` fences:
-
-1. `src/main.cpp` — one include, one `remote_test::begin()` after
-   `ui_task.begin()`, one `remote_test::loop()` in `loop()`.
-2. `src/ui-touch/UITask.h` — three declarations in the public section.
-3. `src/ui-touch/UITask.cpp` — three shim definitions appended at EOF.
-4. `src/MyMesh.cpp` — the plain-text console intercept is compiled out in this
-   build (one `#if !defined(WADAMESH_REMOTE_TEST)` fence) so the controller
-   owns text lines deterministically, while companion frames still reach
-   `checkSerialInterface()`.
-
-`platformio.ini` gets one extra `[env:...]` block at the end. Everything else
-is new files under `src/remote_test/`.
+Keep the `[wadamesh-remote]` hooks in `src/main.cpp`, `src/ui-touch/UITask.h`
+and `.cpp`, `src/MyMesh.h` and `.cpp`, and
+`src/helpers/esp32/MultiTransportCompanionInterface.cpp`. The last hook routes
+companion USB reads through a complete-frame stream, not the physical port.
+The remote build environment is in `platformio.ini`.
 
 Rebase:
 
@@ -117,7 +129,15 @@ blocks are self-contained and do not reorder upstream logic.
 
 ## Verification
 
-- Host parser selftest: `tools/remote_test/parser_selftest.cpp` (g++, no hardware)
+Offline controller tests (no serial port or Python dependencies required):
+
+```bash
+python3 -B -m unittest discover -s tools/remote_test
+g++ -std=c++17 tools/remote_test/parser_selftest.cpp -o "$TMPDIR/rt-parser" && "$TMPDIR/rt-parser"
+g++ -std=c++17 -I src test/test_remote_usb.cpp -o "$TMPDIR/rt-usb" && "$TMPDIR/rt-usb"
+bash scripts/run-host-tests.sh
+```
+
 - Firmware build: `pio run -e LilyGo_TDeck_companion_radio_touch_remote`
 - On-device: flash, open the serial console, `help` → `screen` → `nav home` →
   `capture boot` and confirm the PNG matches the panel.

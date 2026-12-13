@@ -1,0 +1,27 @@
+name: Remote controller host tests
+on:
+  pull_request:
+    paths:
+      - 'src/remote_test/**'
+      - 'tools/remote_test/**'
+      - 'test/test_remote_usb.cpp'
+      - '.github/workflows/remote-test.yml'
+  push:
+    paths:
+      - 'src/remote_test/**'
+      - 'tools/remote_test/**'
+      - 'test/test_remote_usb.cpp'
+      - '.github/workflows/remote-test.yml'
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -B -m unittest discover -s tools/remote_test
+      - run: |
+          g++ -std=c++17 tools/remote_test/parser_selftest.cpp -o "$RUNNER_TEMP/rt-parser"
+          "$RUNNER_TEMP/rt-parser"
+          g++ -std=c++17 -I src test/test_remote_usb.cpp -o "$RUNNER_TEMP/rt-usb"
+          "$RUNNER_TEMP/rt-usb"
