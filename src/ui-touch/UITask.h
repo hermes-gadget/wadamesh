@@ -401,7 +401,7 @@ public:
   void onLvTabChanged(int tab_index);
   // [wadamesh-remote] begin — test hooks for src/remote_test/ (WADAMESH_REMOTE_TEST only)
 #if defined(WADAMESH_REMOTE_TEST)
-  void remoteKey(uint16_t cp);                        // feed a key through the hardware-key path
+  bool remoteKey(uint16_t cp);                        // feed a key through the hardware-key path
   bool remoteSelectTab(int idx);                      // switch bottom tab (0..count-1)
   void remoteShotSetBuffer(void* buf, int w, int h);  // arm/disarm the screenshot mirror
 #endif

@@ -1,4 +1,7 @@
 #include "UITask.h"
+#if defined(WADAMESH_REMOTE_TEST)  // [wadamesh-remote]
+#include "../remote_test/RemoteTest.h"
+#endif
 #include "TouchSleep.h"
 #include "ChatHashtag.h"
 #include <climits>         // INT_MAX (glibc does not pull it in transitively, macOS/ESP-IDF do)
@@ -9070,6 +9073,14 @@ static void webPointerRead(lv_indev_drv_t* drv, lv_indev_data_t* data) {
   // The pointer is still read (and dropped) while blocked, so a tap queued meanwhile
   // does not land once the card is gone. Released keeps the last point: a press that
   // began before the card still ends on what it pressed, never on the card.
+#if defined(WADAMESH_REMOTE_TEST)  // [wadamesh-remote] acknowledge only LVGL samples
+  if (!webRemoteInputBlocked() && remote_test::readTap(x, y, pr)) {
+    data->point.x = x;
+    data->point.y = y;
+    data->state = pr ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    return;
+  }
+#endif
   if (g_web_mirror.readPointer(&x, &y, &pr) && !webRemoteInputBlocked()) {
     data->point.x = x;
     data->point.y = y;
@@ -89764,8 +89775,10 @@ static void docAuditFocus() {
 // [wadamesh-remote] begin — hooks for src/remote_test/ (WADAMESH_REMOTE_TEST only).
 // Kept at EOF so upstream rebases never touch them; see docs/REMOTE_TEST.md.
 #if defined(WADAMESH_REMOTE_TEST)
-void UITask::remoteKey(uint16_t cp) {
-  if (g_lv.keyboard) handleHwKey(static_cast<int>(cp));
+bool UITask::remoteKey(uint16_t cp) {
+  if (!g_lv.keyboard) return false;
+  handleHwKey(static_cast<int>(cp));
+  return true;
 }
 
 bool UITask::remoteSelectTab(int idx) {

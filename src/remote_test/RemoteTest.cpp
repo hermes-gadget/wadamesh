@@ -8,11 +8,11 @@
 // self-contained so upstream rebases only touch a few fenced hook lines.
 //
 // Output lines are prefixed "[rt] " so a host can parse them out of the normal
-// boot/mesh chatter. Input lines are only consumed when the first byte is an
-// ASCII letter, so companion-protocol frames are never stolen.
+// boot/mesh chatter. Tagged requests have one terminal OK or ERR, including
+// jobs that finish on a later loop pass.
 //
 // Screenshots reuse the wadamesh DOC_CAPTURE streamer (16-bit BMP framed by
-// <<<WMSHOT ...>>> / <<<WMEND>>>) via the UITask::remoteCaptureToSerial shim,
+// <<<WMSHOT ...>>> / <<<WMEND>>>) via the UITask::remoteShotSetBuffer shim,
 // so the host toolchain is the same one scripts/doc/capture.py already uses.
 // ============================================================================
 #include "RemoteTest.h"
@@ -25,6 +25,7 @@
 #include <cstring>
 #include <esp_heap_caps.h>
 #include <esp_task_wdt.h>
+#include <esp_rom_crc.h>
 #include <lvgl.h>
 
 #include "MyMesh.h"
@@ -32,7 +33,7 @@
 #include <helpers/BaseSerialInterface.h>
 extern volatile bool g_usb_files_owns_serial;
 #include "UITask.h"
-#include "helpers/esp32/WebMirror.h"
+
 
 namespace remote_test {
 namespace {
@@ -64,13 +65,13 @@ bool ownsPort() {
 }
 
 struct TapJob {
-  bool     active;
-  int16_t  x, y;
-  uint8_t  phase;      // 0 idle, 1 pressed (waiting for hold to elapse)
-  uint32_t press_ms;
-  uint16_t hold_ms;
+  bool active = false;
+  int16_t x, y;
+  bool pressed, sampled;
+  uint32_t started;
+  uint16_t hold;
 };
-TapJob s_tap = {};
+TapJob s_tap;
 
 struct TypeJob {
   bool     active;
@@ -150,54 +151,64 @@ const char* tabName(int idx, int count) {
 }
 
 // ── output ─────────────────────────────────────────────────────────────────
-void out(const char* fmt, ...) {
+// There is only one outstanding job. A busy reply must not replace its ID.
+char request[17] = {};
+bool rejected = false;
+
+void report(bool error, const char* fmt, ...) {
+  if (error) rejected = true;
+  if (!ownsPort()) return;
   char buf[256];
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(buf, sizeof(buf), fmt, ap);
   va_end(ap);
-  Serial.print("[rt] ");
-  Serial.println(buf);
+  if (*request) Serial.printf("[rt] %s %s %s\n", request, error ? "ERR" : "DATA", buf);
+  else Serial.printf("[rt] %s%s\n", error ? "ERR " : "", buf);
+}
+#define out(...) report(false, __VA_ARGS__)
+#define fail(...) report(true, __VA_ARGS__)
+
+void finish() {
+  if (*request && !rejected && ownsPort()) Serial.printf("[rt] %s OK\n", request);
+  request[0] = 0;
 }
 
-// ── jobs ───────────────────────────────────────────────────────────────────
 void startTap(int16_t x, int16_t y, uint16_t hold_ms) {
-  if (s_tap.active) {
-    out("tap busy");
-    return;
-  }
-  s_tap.active   = true;
-  s_tap.x        = x;
-  s_tap.y        = y;
-  s_tap.hold_ms  = hold_ms ? hold_ms : kTapDefaultHoldMs;
-  s_tap.phase    = 1;
-  s_tap.press_ms = millis();
-  g_web_mirror.pushPointer(x, y, 1);
+  s_tap.active = true;
+  s_tap.x = x;
+  s_tap.y = y;
+  s_tap.hold = hold_ms ? hold_ms : kTapDefaultHoldMs;
+  s_tap.pressed = true;
+  s_tap.sampled = false;
+  s_tap.started = millis();
 }
 
 void serviceTap(uint32_t now) {
-  if (!s_tap.active || s_tap.phase != 1) return;
-  if (now - s_tap.press_ms < s_tap.hold_ms) return;
-  g_web_mirror.pushPointer(s_tap.x, s_tap.y, 0);
-  s_tap.phase  = 0;
-  s_tap.active = false;
-  out("tap %d %d done", s_tap.x, s_tap.y);
+  if (!s_tap.active) return;
+  if (!s_tap.sampled) {
+    if (now - s_tap.started < 1500) return;
+    s_tap.active = false;
+    fail("tap: UI did not sample pointer");
+    finish();
+  } else if (!s_tap.pressed) {
+    s_tap.active = false;
+    out("tap %d %d done", s_tap.x, s_tap.y);
+    finish();
+  } else if (now - s_tap.started >= s_tap.hold) {
+    s_tap.pressed = false;
+    s_tap.sampled = false;
+    s_tap.started = now;
+  }
 }
 
 void startType(const char* text) {
-  if (!text || !*text) { out("type: empty"); return; }
-  if (s_type.active) { out("type busy"); return; }
-  size_t n = 0;
-  for (const char* p = text; *p && n + 1 < sizeof(s_type.text); ++p) {
-    const unsigned char c = static_cast<unsigned char>(*p);
-    if (c < 0x20 || c > 0x7E) continue;   // ASCII printables only (v1)
-    s_type.text[n++] = static_cast<char>(c);
-  }
-  s_type.text[n] = '\0';
-  s_type.len     = n;
-  s_type.pos     = 0;
-  s_type.last_ms = 0;
-  s_type.active  = n > 0;
+  size_t n = strlen(text);
+  if (!n || n >= sizeof(s_type.text)) { fail("type: expected 1..199 printable ASCII bytes"); return; }
+  memcpy(s_type.text, text, n + 1);
+  s_type.len = n;
+  s_type.pos = s_type.last_ms = 0;
+  s_type.active = true;
   out("type %u chars", static_cast<unsigned>(n));
 }
 
@@ -206,18 +217,25 @@ void serviceType(uint32_t now) {
   if (s_type.last_ms && now - s_type.last_ms < 15) return;
   s_type.last_ms = now;
   for (uint8_t i = 0; i < kTypeCharsPerPass && s_type.pos < s_type.len; ++i) {
-    s_ui->remoteKey(static_cast<uint16_t>(static_cast<unsigned char>(s_type.text[s_type.pos++])));
+    if (!s_ui->remoteKey(s_type.text[s_type.pos])) {
+      s_type.active = false;
+      fail("type: keyboard unavailable after %u chars", unsigned(s_type.pos));
+      finish();
+      return;
+    }
+    ++s_type.pos;
   }
   if (s_type.pos >= s_type.len) {
     s_type.active = false;
     out("type done");
+    finish();
   }
 }
 
 void printTree(lv_obj_t* obj, int depth, int* budget) {
   if (!obj || !budget || *budget <= 0 || depth > kTreeMaxDepth) return;
   --*budget;
-  Serial.printf("[rt] tree %*s%s %d,%d %dx%d%s%s\n", depth * 2, "",
+  out("tree %*s%s %d,%d %dx%d%s%s", depth * 2, "",
                 className(obj), static_cast<int>(lv_obj_get_x(obj)),
                 static_cast<int>(lv_obj_get_y(obj)),
                 static_cast<int>(lv_obj_get_width(obj)),
@@ -239,9 +257,9 @@ void cmdHelp() {
 
 void cmdNav(char* args) {
   char* tok = nextToken(&args);
-  if (!tok) { out("nav: need index or name"); return; }
+  if (!tok) { fail("nav: need index or name"); return; }
   const int count = tabCount();
-  if (count <= 0) { out("nav: no tabview"); return; }
+  if (count <= 0) { fail("nav: no tabview"); return; }
   int idx = -1;
   uint32_t v = 0;
   if (parseU32(tok, &v) && v < static_cast<uint32_t>(count)) {
@@ -259,26 +277,26 @@ void cmdNav(char* args) {
   } else if (strcmp(tok, "settings") == 0) {
     idx = count - 1;
   }
-  if (idx < 0 || idx >= count) { out("nav: unknown target (count=%d)", count); return; }
-  if (!s_ui->remoteSelectTab(idx)) { out("nav: switch failed"); return; }
+  if (idx < 0 || idx >= count) { fail("nav: unknown target (count=%d)", count); return; }
+  if (!s_ui->remoteSelectTab(idx)) { fail("nav: switch failed"); return; }
   out("nav %d %s", idx, tabName(idx, count));
 }
 
 void cmdTab(char* args) {
   char* tok = nextToken(&args);
   const int count = tabCount();
-  if (count <= 0) { out("tab: no tabview"); return; }
+  if (count <= 0) { fail("tab: no tabview"); return; }
   int cur = tabIndex();
   if (!tok || strcmp(tok, "next") == 0) cur = (cur + 1) % count;
   else if (strcmp(tok, "prev") == 0 || strcmp(tok, "previous") == 0) cur = (cur + count - 1) % count;
-  else { out("tab: next|prev"); return; }
-  if (!s_ui->remoteSelectTab(cur)) { out("tab: switch failed"); return; }
+  else { fail("tab: next|prev"); return; }
+  if (!s_ui->remoteSelectTab(cur)) { fail("tab: switch failed"); return; }
   out("nav %d %s", cur, tabName(cur, count));
 }
 
 void cmdKey(char* args) {
   char* tok = nextToken(&args);
-  if (!tok) { out("key: need a name"); return; }
+  if (!tok) { fail("key: need a name"); return; }
   int code = -1;
   if (strcmp(tok, "enter") == 0 || strcmp(tok, "return") == 0) code = 0x0D;
   else if (strcmp(tok, "backspace") == 0) code = 0x08;
@@ -291,8 +309,8 @@ void cmdKey(char* args) {
   else if (strcmp(tok, "right") == 0) code = LV_KEY_RIGHT;
   else if (strcmp(tok, "space") == 0) code = ' ';
   else if (tok[1] == '\0') code = static_cast<unsigned char>(tok[0]);
-  if (code < 0) { out("key: unknown '%s'", tok); return; }
-  s_ui->remoteKey(static_cast<uint16_t>(code));
+  if (code < 0) { fail("key: unknown '%s'", tok); return; }
+  if (!s_ui->remoteKey(code)) { fail("key: keyboard unavailable"); return; }
   out("key %s", tok);
 }
 
@@ -300,14 +318,14 @@ void cmdStatus() {
   const int count = tabCount();
   const int idx   = tabIndex();
   const NodePrefs* prefs = s_mesh->getNodePrefs();
-  if (!prefs) { out("status: no prefs"); return; }
+  if (!prefs) { fail("status: no prefs"); return; }
   out("status uptime_ms=%lu heap=%u psram_free=%u tab=%d name=%s tabs=%d off=%d locked=%d",
       static_cast<unsigned long>(millis()),
       static_cast<unsigned>(ESP.getFreeHeap()),
       static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
       idx, tabName(idx, count), count,
       s_ui->isScreenOff() ? 1 : 0, s_ui->isManualLock() ? 1 : 0);
-  out("radio freq=%.3f bw=%.1f sf=%u cr=%u tx=%d airtime=%.2f",
+  out("radio freq=%.9g bw=%.9g sf=%u cr=%u tx=%d airtime=%.2f",
       prefs->freq, prefs->bw, static_cast<unsigned>(prefs->sf),
       static_cast<unsigned>(prefs->cr), static_cast<int>(prefs->tx_power_dbm),
       prefs->airtime_factor);
@@ -335,9 +353,9 @@ bool applyRadio(const RadioSettings& cfg) {
 
 void cmdSetrf(char* args) {
   RadioSettings cfg;
-  if (!parseRadio(args, MAX_LORA_TX_POWER, cfg)) { out("setrf: invalid settings"); return; }
+  if (!parseRadio(args, MAX_LORA_TX_POWER, cfg)) { fail("setrf: invalid settings"); return; }
   NodePrefs* prefs = s_mesh->getNodePrefs();
-  if (!prefs) { out("setrf: no prefs"); return; }
+  if (!prefs) { fail("setrf: no prefs"); return; }
   const RadioSettings old{prefs->freq, prefs->bw, prefs->sf, prefs->cr, prefs->tx_power_dbm};
   auto assign = [prefs](const RadioSettings& x) {
     prefs->freq = x.freq;
@@ -356,15 +374,19 @@ void cmdSetrf(char* args) {
     assign(old);
   }
   const bool restored = applyRadio(old);
-  out("setrf: apply/save failed; radio rollback %s", restored ? "ok" : "failed");
+  fail("setrf: apply/save failed; radio rollback %s", restored ? "ok" : "failed");
 }
 
 void cmdCapture(char* args) {
   char* name = nextToken(&args);
   const char* shot = (name && *name) ? name : "rt";
+  if (nextToken(&args) || strlen(shot) > 64 || shot[0] == '.' ||
+      strspn(shot, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") != strlen(shot)) {
+    fail("capture: invalid name"); return;
+  }
   const int W = lv_disp_get_hor_res(nullptr);
   const int H = lv_disp_get_ver_res(nullptr);
-  if (W <= 0 || H <= 0) { out("capture: bad display"); return; }
+  if (W <= 0 || H <= 0) { fail("capture: bad display"); return; }
 
   // Reuse the firmware's own screenshot mirror: arming this buffer makes the
   // LVGL flush callback also copy every flushed area into it, so a forced full
@@ -372,7 +394,7 @@ void cmdCapture(char* args) {
   lv_color_t* buf = (lv_color_t*)heap_caps_malloc((size_t)W * H * sizeof(lv_color_t),
                                                  MALLOC_CAP_SPIRAM);
   if (!buf) buf = (lv_color_t*)malloc((size_t)W * H * sizeof(lv_color_t));
-  if (!buf) { out("capture: no buffer"); return; }
+  if (!buf) { fail("capture: no buffer"); return; }
 
   s_ui->remoteShotSetBuffer(buf, W, H);
   lv_obj_invalidate(lv_scr_act());
@@ -403,26 +425,30 @@ void cmdCapture(char* args) {
   out("capture begin name=%s w=%d h=%d bytes=%u", shot, W, H, static_cast<unsigned>(total));
   Serial.printf("\n<<<WMSHOT name=%s w=%d h=%d bytes=%u>>>\n", shot, W, H,
                 static_cast<unsigned>(total));
+  uint32_t crc = esp_rom_crc32_le(0, hdr, sizeof hdr);
   Serial.write(hdr, sizeof hdr);
   static const uint8_t pad[4] = {0, 0, 0, 0};
   const uint32_t pad_n = row_bytes - (uint32_t)W * 2u;
   for (int y = H - 1; y >= 0; --y) {
-    Serial.write((const uint8_t*)(buf + (size_t)y * W), (size_t)W * 2u);
+    const auto* row = (const uint8_t*)(buf + (size_t)y * W);
+    crc = esp_rom_crc32_le(crc, row, W * 2u);
+    if (pad_n) crc = esp_rom_crc32_le(crc, pad, pad_n);
+    Serial.write(row, (size_t)W * 2u);
     if (pad_n) Serial.write(pad, pad_n);
     if ((y & 0x0F) == 0) esp_task_wdt_reset();
   }
   Serial.print("\n<<<WMEND>>>\n");
   Serial.flush();
   free(buf);
-  out("capture end name=%s", shot);
+  out("capture end name=%s crc32=%08lx", shot, (unsigned long)crc);
 }
 
-void execute(char* line) {
+void dispatch(char* line) {
   CommandLine cmd = {};
   const ParseResult r = parseLine(line, &cmd);
-  if (r == ParseResult::Empty || r == ParseResult::NotACmd) return;
-  if (r == ParseResult::TooLong) { out("err: line too long"); return; }
-  if (!isKnownCommand(cmd.command)) { out("err: unknown cmd '%s' (try help)", cmd.command); return; }
+  if (r == ParseResult::Empty || r == ParseResult::NotACmd) { fail("invalid command"); return; }
+  if (r == ParseResult::TooLong) { fail("err: line too long"); return; }
+  if (!isKnownCommand(cmd.command)) { fail("err: unknown cmd '%s' (try help)", cmd.command); return; }
 
   const char* c = cmd.command;
   char* args = cmd.args;
@@ -438,17 +464,20 @@ void execute(char* line) {
   else if (strcmp(c, "tab") == 0) cmdTab(args);
   else if (strcmp(c, "back") == 0) {
     if (tabCount() > 0 && s_ui->remoteSelectTab(2)) out("nav 2 home");
-    else out("back: failed");
+    else fail("back: failed");
   } else if (strcmp(c, "tap") == 0) {
     char* xs = nextToken(&args);
     char* ys = nextToken(&args);
     char* hs = nextToken(&args);
     uint32_t x = 0, y = 0, hold = 0;
     if (!parseU32(xs ? xs : "", &x) || !parseU32(ys ? ys : "", &y)) {
-      out("tap: <x> <y> [hold_ms]");
+      fail("tap: <x> <y> [hold_ms]");
       return;
     }
-    if (hs && !parseU32(hs, &hold, kTapMaxHoldMs)) { out("tap: bad hold"); return; }
+    if (hs && !parseU32(hs, &hold, kTapMaxHoldMs)) { fail("tap: bad hold"); return; }
+    if (x >= lv_disp_get_hor_res(nullptr) || y >= lv_disp_get_ver_res(nullptr) || nextToken(&args)) {
+      fail("tap: invalid coordinates or extra argument"); return;
+    }
     startTap(static_cast<int16_t>(x), static_cast<int16_t>(y), static_cast<uint16_t>(hold));
   } else if (strcmp(c, "key") == 0 || strcmp(c, "press") == 0) cmdKey(args);
   else if (strcmp(c, "type") == 0 || strcmp(c, "text") == 0) startType(args);
@@ -462,15 +491,16 @@ void execute(char* line) {
   } else if (strcmp(c, "setrf") == 0) cmdSetrf(args);
   else if (strcmp(c, "display") == 0) {
     char* tok = nextToken(&args);
-    if (!tok) { out("display: on|off"); return; }
+    if (!tok) { fail("display: on|off"); return; }
     if (strcmp(tok, "on") == 0) { s_ui->wakeScreen(); out("display on"); }
     else if (strcmp(tok, "off") == 0) { s_ui->sleepScreen(); out("display off"); }
-    else out("display: on|off");
+    else fail("display: on|off");
   } else if (strcmp(c, "lock") == 0) { s_ui->lockScreen(); out("locked"); }
   else if (strcmp(c, "unlock") == 0) { s_ui->unlockScreen(); out("unlocked"); }
   else if (strcmp(c, "wake") == 0) { s_ui->wakeScreen(); out("awake"); }
   else if (strcmp(c, "reboot") == 0 || strcmp(c, "restart") == 0) {
     out("rebooting");
+    finish();  // acknowledgement of acceptance, not of the next boot
     Serial.flush();
     delay(120);
     ESP.restart();
@@ -478,6 +508,26 @@ void execute(char* line) {
 }
 
 // ── serial input ───────────────────────────────────────────────────────────
+void execute(char* line) {
+  const char* tag = "";
+  if (!strncmp(line, "rt ", 3)) {
+    line += 3;
+    if (strspn(line, "0123456789abcdef") != 16 || line[16] != ' ') return;
+    tag = line;
+    line[16] = 0;
+    line += 17;
+  }
+  if (s_tap.active || s_type.active) {
+    if (*tag) Serial.printf("[rt] %s ERR busy\n", tag);
+    else Serial.println("[rt] ERR busy");
+    return;
+  }
+  strcpy(request, tag);
+  rejected = false;
+  dispatch(line);
+  if (!s_tap.active && !s_type.active) finish();
+}
+
 void pollSerial() {
   for (int i = 0; i < 512 && !mux.available() && ownsPort(); ++i) {
     if (!binary.port || !binary.port->available()) break;
@@ -488,6 +538,16 @@ void pollSerial() {
 }
 
 }  // namespace
+
+bool readTap(int16_t& x, int16_t& y, bool& pressed) {
+  if (!ownsPort() || !s_tap.active) return false;
+  x = s_tap.x;
+  y = s_tap.y;
+  pressed = s_tap.pressed;
+  if (!s_tap.sampled) s_tap.started = millis();
+  s_tap.sampled = true;
+  return true;
+}
 
 Stream& companion(Stream& port) {
   binary.port = &port;
@@ -506,7 +566,7 @@ void begin(UITask* ui, MyMesh* mesh) {
 void loop() {
   if (!ownsPort()) {
     mux.reset();
-    if (s_tap.active) g_web_mirror.pushPointer(s_tap.x, s_tap.y, 0);
+    request[0] = 0;
     s_tap.active = s_type.active = false;
     return;
   }

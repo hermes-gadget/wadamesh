@@ -21,6 +21,7 @@ void begin(UITask* ui, MyMesh* mesh);
 
 // Service serial input + long-running jobs. Call once per main-loop pass.
 void loop();
+bool readTap(int16_t& x, int16_t& y, bool& pressed);
 Stream& companion(Stream& port);
 
 }  // namespace remote_test
