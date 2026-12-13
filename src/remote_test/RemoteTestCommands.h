@@ -8,6 +8,8 @@
 // See docs/REMOTE_TEST.md for the full command reference and the line protocol.
 // ============================================================================
 #include <cctype>
+#include <cstdlib>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -29,7 +31,7 @@ struct CommandLine {
 // True when the byte can begin a text command. Companion-protocol frames start
 // with '<' or a binary command byte (1..62), so a letter is unambiguous.
 inline bool isCommandStart(int b) {
-  if (b == '<') return false;
+  if (b == '?') return true;
   return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z');
 }
 
@@ -65,14 +67,14 @@ inline ParseResult parseLine(const char* line, CommandLine* out) {
     ++n;
   }
   out->command[n] = '\0';
-  while (line[n] && std::isspace(static_cast<unsigned char>(line[n]))) ++n;
-
-  size_t a = 0;
-  while (line[n] && a + 1 < sizeof(out->args)) {
-    out->args[a++] = line[n++];
-  }
-  // Trim trailing whitespace.
-  while (a > 0 && std::isspace(static_cast<unsigned char>(out->args[a - 1]))) --a;
+  if (line[n] && line[n] != ' ') return ParseResult::TooLong;
+  const bool text = !strcmp(out->command, "type") || !strcmp(out->command, "text");
+  if (line[n]) ++n;  // Exactly one separator; further spaces belong to the text.
+  if (!text) while (line[n] == ' ') ++n;
+  size_t a = total - n;
+  if (a >= sizeof(out->args)) return ParseResult::TooLong;
+  memcpy(out->args, line + n, a);
+  if (!text) while (a && out->args[a - 1] == ' ') --a;
   out->args[a] = '\0';
   return ParseResult::Ok;
 }
@@ -84,7 +86,7 @@ inline bool parseU32(const char* s, uint32_t* out, uint32_t max_value = 0xFFFFFF
   for (const char* p = s; *p; ++p) {
     if (!std::isdigit(static_cast<unsigned char>(*p))) return false;
     const uint32_t digit = static_cast<uint32_t>(*p - '0');
-    if (value > (max_value - digit) / 10u) return false;
+    if (value > max_value / 10u || (value == max_value / 10u && digit > max_value % 10u)) return false;
     value = value * 10u + digit;
   }
   *out = value;
@@ -120,6 +122,40 @@ inline char* nextToken(char** args) {
   if (*p) { *p = '\0'; ++p; }
   *args = p;
   return start;
+}
+
+struct RadioSettings {
+  float freq, bw;
+  uint8_t sf, cr;
+  int8_t power;
+};
+
+inline bool decimal(const char* token, float& value) {
+  if (!token || !*token || strspn(token, "0123456789.") != strlen(token)) return false;
+  char* end;
+  value = strtof(token, &end);
+  return end != token && !*end && std::isfinite(value);
+}
+
+inline bool parseRadio(char* args, int maxPower, RadioSettings& result) {
+  float freq, bw;
+  uint32_t sf, cr;
+  int32_t power;
+  // Intersection of the T-Deck SX1262 and the boot-time preference limits.
+  if (!decimal(nextToken(&args), freq) || freq < 400 || freq > 960 ||
+      !decimal(nextToken(&args), bw) ||
+      !parseU32(nextToken(&args), &sf, 12) || sf < 5 ||
+      !parseU32(nextToken(&args), &cr, 8) || cr < 5 ||
+      !parseI32(nextToken(&args), &power) || power < -9 || power > maxPower ||
+      power > 22 || nextToken(&args)) return false;
+  const float allowed[] = {7.8f, 10.4f, 15.6f, 20.8f, 31.25f, 41.7f, 62.5f, 125, 250, 500};
+  for (float candidate : allowed) {
+    if (bw == candidate) {
+      result = {freq, bw, uint8_t(sf), uint8_t(cr), int8_t(power)};
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace remote_test

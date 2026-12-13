@@ -300,38 +300,50 @@ void cmdStatus() {
       prefs->airtime_factor);
 }
 
+// MeshCore's setParams/setTxPower discard RadioLib errors. Use its T-Deck
+// device directly, keeping the same RX timing bookkeeping under the SPI lock.
+bool applyRadio(const RadioSettings& cfg) {
+  radio_driver.radioAcquire();
+  const auto symbols = radio_driver.preambleLengthForSF(cfg.sf);
+  bool ok = radio.setFrequency(cfg.freq) == RADIOLIB_ERR_NONE &&
+            radio.setSpreadingFactor(cfg.sf) == RADIOLIB_ERR_NONE &&
+            radio.setBandwidth(cfg.bw) == RADIOLIB_ERR_NONE &&
+            radio.setCodingRate(cfg.cr) == RADIOLIB_ERR_NONE &&
+            radio.setPreambleLength(symbols) == RADIOLIB_ERR_NONE &&
+            radio.setOutputPower(cfg.power) == RADIOLIB_ERR_NONE;
+  if (ok) {
+    auto pm = radio_driver.calcMaxPacketMillis(cfg.sf, cfg.bw, cfg.cr, symbols);
+    radio.setPreambleMillis(pm.preambleMillis);
+    radio.setMaxPayloadMillis(pm.payloadMillis);
+  }
+  radio_driver.radioRelease();
+  return ok;
+}
+
 void cmdSetrf(char* args) {
-  char* freq_s = nextToken(&args);
-  char* bw_s   = nextToken(&args);
-  char* sf_s   = nextToken(&args);
-  char* cr_s   = nextToken(&args);
-  char* dbm_s  = nextToken(&args);
-  if (!freq_s || !bw_s || !sf_s || !cr_s || !dbm_s) {
-    out("setrf: <freq_mhz> <bw_khz> <sf> <cr> <dbm>");
-    return;
-  }
-  uint32_t sf = 0, cr = 0;
-  int32_t dbm = 0;
-  if (!parseU32(sf_s, &sf, 12) || !parseU32(cr_s, &cr, 8) || !parseI32(dbm_s, &dbm)) {
-    out("setrf: bad sf/cr/dbm");
-    return;
-  }
-  const float freq = atof(freq_s);
-  const float bw   = atof(bw_s);
-  if (freq < 150.0f || freq > 960.0f || bw <= 0.0f) {
-    out("setrf: freq/bw out of range");
-    return;
-  }
-  const NodePrefs* prefs = s_mesh->getNodePrefs();
+  RadioSettings cfg;
+  if (!parseRadio(args, MAX_LORA_TX_POWER, cfg)) { out("setrf: invalid settings"); return; }
+  NodePrefs* prefs = s_mesh->getNodePrefs();
   if (!prefs) { out("setrf: no prefs"); return; }
-  if (!s_ui->setRadioParams(freq, bw, static_cast<uint8_t>(sf), static_cast<uint8_t>(cr),
-                            static_cast<int8_t>(dbm), prefs->airtime_factor)) {
-    out("setrf failed");
-    return;
+  const RadioSettings old{prefs->freq, prefs->bw, prefs->sf, prefs->cr, prefs->tx_power_dbm};
+  auto assign = [prefs](const RadioSettings& x) {
+    prefs->freq = x.freq;
+    prefs->bw = x.bw;
+    prefs->sf = x.sf;
+    prefs->cr = x.cr;
+    prefs->tx_power_dbm = x.power;
+  };
+  if (applyRadio(cfg)) {
+    assign(cfg);
+    if (s_mesh->savePrefs()) {
+      out("radio freq=%.9g bw=%.9g sf=%u cr=%u tx=%d", prefs->freq, prefs->bw,
+          unsigned(prefs->sf), unsigned(prefs->cr), int(prefs->tx_power_dbm));
+      return;
+    }
+    assign(old);
   }
-  out("radio freq=%.3f bw=%.1f sf=%u cr=%u tx=%d",
-      freq, bw, static_cast<unsigned>(sf), static_cast<unsigned>(cr),
-      static_cast<int>(dbm));
+  const bool restored = applyRadio(old);
+  out("setrf: apply/save failed; radio rollback %s", restored ? "ok" : "failed");
 }
 
 void cmdCapture(char* args) {
