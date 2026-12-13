@@ -1,4 +1,7 @@
 #include "MultiTransportCompanionInterface.h"
+#if defined(WADAMESH_REMOTE_TEST)  // [wadamesh-remote]
+#include "../../remote_test/RemoteTest.h"
+#endif
 #include <helpers/RepeaterTcpOtaEmit.h>
 #include "WifiRuntimeStore.h"   // persist BLE on/off (ble_en) across reboots
 #include "WebMirror.h"          // web UI mirror bridge (served over the WS server)
@@ -37,7 +40,11 @@ MultiTransportCompanionInterface::MultiTransportCompanionInterface()
 }
 
 void MultiTransportCompanionInterface::begin(Stream& usb_serial, uint16_t tcp_port, uint16_t ws_port) {
+#if defined(WADAMESH_REMOTE_TEST)  // [wadamesh-remote] no second raw USB reader
+  _usb.begin(remote_test::companion(usb_serial));
+#else
   _usb.begin(usb_serial);
+#endif
   _tcp_port = tcp_port;
   _ws_port = ws_port;
   _last_reply_target = REPLY_TARGET_USB;

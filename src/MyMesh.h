@@ -161,6 +161,9 @@ public:
 
   const char *getNodeName();
   NodePrefs *getNodePrefs();
+#if defined(WADAMESH_REMOTE_TEST)  // [wadamesh-remote]
+  bool remoteRescueActive() const { return _cli_rescue; }
+#endif
   uint32_t getBLEPin();
   bool     setBLEPin(uint32_t pin);   // user-chosen 6-digit pairing code (persisted; applies next boot)
   uint32_t getOrphanedBlobs() const { return _orphaned_blobs; }   // see PENDING_DEL_MAX (#222)

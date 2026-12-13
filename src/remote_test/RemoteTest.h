@@ -10,6 +10,7 @@
 
 #if defined(WADAMESH_REMOTE_TEST) && WADAMESH_REMOTE_TEST
 
+class Stream;
 class UITask;
 class MyMesh;
 
@@ -20,6 +21,7 @@ void begin(UITask* ui, MyMesh* mesh);
 
 // Service serial input + long-running jobs. Call once per main-loop pass.
 void loop();
+Stream& companion(Stream& port);
 
 }  // namespace remote_test
 

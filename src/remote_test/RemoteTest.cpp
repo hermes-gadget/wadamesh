@@ -28,7 +28,9 @@
 #include <lvgl.h>
 
 #include "MyMesh.h"
-#include "RemoteTestCommands.h"
+#include "UsbMux.h"
+#include <helpers/BaseSerialInterface.h>
+extern volatile bool g_usb_files_owns_serial;
 #include "UITask.h"
 #include "helpers/esp32/WebMirror.h"
 
@@ -36,7 +38,6 @@ namespace remote_test {
 namespace {
 
 // ── tunables ───────────────────────────────────────────────────────────────
-constexpr size_t   kLineBuffer         = 256;
 constexpr uint32_t kTapDefaultHoldMs   = 80;
 constexpr uint16_t kTapMaxHoldMs       = 4000;
 constexpr uint8_t  kTypeCharsPerPass   = 3;
@@ -46,9 +47,21 @@ constexpr int      kTreeMaxNodes       = 160;
 UITask* s_ui   = nullptr;
 MyMesh* s_mesh = nullptr;
 
-char   s_line[kLineBuffer];
-size_t s_line_len  = 0;
-bool   s_line_open = false;
+UsbMux<MAX_FRAME_SIZE> mux;
+class CompanionStream : public Stream {
+ public:
+  Stream* port = nullptr;
+  int available() override { return mux.available(); }
+  int peek() override { return mux.peek(); }
+  int read() override { return mux.read(); }
+  void flush() override { port->flush(); }
+  size_t write(uint8_t b) override { return port->write(b); }
+  size_t write(const uint8_t* bytes, size_t n) override { return port->write(bytes, n); }
+} binary;
+
+bool ownsPort() {
+  return s_ui && s_mesh && !g_usb_files_owns_serial && !s_mesh->remoteRescueActive();
+}
 
 struct TapJob {
   bool     active;
@@ -466,49 +479,40 @@ void execute(char* line) {
 
 // ── serial input ───────────────────────────────────────────────────────────
 void pollSerial() {
-  while (Serial.available()) {
-    int b = Serial.peek();
-    if (b < 0) return;
-    if (!s_line_open) {
-      if (b == '\r' || b == '\n') { Serial.read(); continue; }  // stray CRLF
-      // Anything that cannot start a text command is a companion frame: leave
-      // every byte for the mesh stack.
-      if (!isCommandStart(b)) return;
-      s_line_open = true;
-      s_line_len  = 0;
-    }
-    b = Serial.read();
-    if (b < 0) return;
-    if (b == '\r' || b == '\n') {
-      s_line[s_line_len] = '\0';
-      s_line_open = false;
-      s_line_len  = 0;
-      execute(s_line);
-      continue;
-    }
-    if (s_line_len + 1 < sizeof(s_line)) {
-      s_line[s_line_len++] = static_cast<char>(b);
-    } else {
-      s_line_open = false;
-      s_line_len  = 0;
-      out("err: line too long");
-    }
+  for (int i = 0; i < 512 && !mux.available() && ownsPort(); ++i) {
+    if (!binary.port || !binary.port->available()) break;
+    int b = binary.port->read();
+    if (b < 0) break;
+    if (mux.feed(b, millis())) { execute(mux.line); break; }
   }
 }
 
 }  // namespace
 
+Stream& companion(Stream& port) {
+  binary.port = &port;
+  mux.reset();
+  return binary;
+}
+
 void begin(UITask* ui, MyMesh* mesh) {
   s_ui   = ui;
   s_mesh = mesh;
+  if (!ownsPort()) return;
   out("ready build=" __DATE__ " " __TIME__);
   out("type 'help' for commands");
 }
 
 void loop() {
-  if (!s_ui) return;
-  const uint32_t now = millis();
+  if (!ownsPort()) {
+    mux.reset();
+    if (s_tap.active) g_web_mirror.pushPointer(s_tap.x, s_tap.y, 0);
+    s_tap.active = s_type.active = false;
+    return;
+  }
   pollSerial();
+  if (!ownsPort()) return;
+  const uint32_t now = millis();
   serviceTap(now);
   serviceType(now);
 }
