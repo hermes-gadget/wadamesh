@@ -17,10 +17,15 @@ Screenshots decode to PNG when Pillow is available, else to binary PPM (P6).
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
+import secrets
+import struct
 import sys
+import threading
 import time
+import zlib
 
 try:
     import serial
@@ -35,103 +40,150 @@ class Link:
     def __init__(self, port: str, baud: int = 115200, timeout: float = 2.0):
         if serial is None:
             raise RuntimeError("pyserial not found: pip install pyserial")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError('serial timeout must be positive and finite')
         self.ser = serial.serial_for_url(port, baudrate=baud, timeout=timeout,
                                          write_timeout=5.0)
         self.buf = bytearray()
+        self.lock = threading.Lock()
+        self.timeout = timeout
 
     def close(self) -> None:
-        try:
+        with self.lock:
             self.ser.close()
-        except Exception:
-            pass
 
-    # ---- raw -------------------------------------------------------------
-    def _fill(self, timeout: float) -> bool:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            chunk = self.ser.read(4096)
-            if chunk:
-                self.buf += chunk
-                return True
-            time.sleep(0.01)
-        return False
+    @staticmethod
+    def _remaining(deadline):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("remote deadline expired; outcome unknown")
+        return left
 
-    def _read_until(self, marker: bytes, timeout: float) -> bytes:
-        deadline = time.time() + timeout
-        while marker not in self.buf:
-            if time.time() > deadline:
-                raise TimeoutError(f"timed out waiting for {marker!r}")
-            if not self._fill(min(0.5, max(0.01, deadline - time.time()))):
+    def _fill(self, deadline):
+        self.ser.timeout = min(self.timeout, self._remaining(deadline))
+        self.buf.extend(self.ser.read(min(4096, self.ser.in_waiting or 1)))
+        self._remaining(deadline)
+
+    def _exact(self, size, deadline):
+        while len(self.buf) < size:
+            self._fill(deadline)
+        self._remaining(deadline)
+        result = bytes(self.buf[:size])
+        del self.buf[:size]
+        return result
+
+    def _line(self, deadline):
+        while True:
+            end = self.buf.find(b'\n')
+            if 0 <= end <= 1024:
+                return self._exact(end + 1, deadline)[:-1].removesuffix(b'\r')
+            if len(self.buf) > 1024:
+                raise RuntimeError('overlong serial line; outcome unknown')
+            self._fill(deadline)
+
+    def _responses(self, command, deadline):
+        tag = secrets.token_hex(8).encode()
+        prefix = b'[rt] ' + tag + b' '
+        packet = b'rt ' + tag + b' ' + command.encode('ascii') + b'\n'
+        self.ser.write_timeout = self._remaining(deadline)
+        if self.ser.write(packet) != len(packet):
+            raise OSError('short serial write; outcome unknown')
+        while True:
+            line = self._line(deadline)
+            if line.startswith((b'[rt] ready', b'[BOOT]', b'ESP-ROM:', b'rst:')):
+                raise RuntimeError('device reset; outcome unknown')
+            if not line.startswith(prefix):
                 continue
-        idx = self.buf.index(marker) + len(marker)
-        out = bytes(self.buf[:idx])
-        del self.buf[:idx]
-        return out
+            result = line[len(prefix):]
+            if result == b'OK':
+                self._remaining(deadline)
+                return
+            if result.startswith(b'ERR '):
+                raise RuntimeError(result[4:].decode('ascii', 'replace'))
+            if not result.startswith(b'DATA '):
+                raise RuntimeError('malformed remote reply; outcome unknown')
+            yield result[5:]
 
-    def _read_exact(self, n: int, timeout: float) -> bytes:
-        deadline = time.time() + timeout
-        while len(self.buf) < n:
-            if time.time() > deadline:
-                raise TimeoutError(f"timed out reading {n} bytes ({len(self.buf)})")
-            self._fill(min(0.5, max(0.01, deadline - time.time())))
-        out = bytes(self.buf[:n])
-        del self.buf[:n]
-        return out
+    def _transaction(self, command, wait, consume):
+        if not math.isfinite(wait) or wait <= 0:
+            raise ValueError('timeout must be positive and finite')
+        with self.lock:
+            deadline = time.monotonic() + wait
+            try:
+                # Every operation starts with a fresh challenge, even after a
+                # timeout. Never replay a command whose outcome is unknown.
+                ready = list(self._responses('ping', deadline))
+                if len(ready) != 1 or not re.fullmatch(rb'pong [0-9]+', ready[0]):
+                    raise RuntimeError('device not ready')
+                return consume(self._responses(command, deadline), deadline)
+            finally:
+                # Do not retain partial text, binary or unrelated trailing
+                # replies across requests. The next challenge has its own ID.
+                self.buf.clear()
 
-    # ---- commands --------------------------------------------------------
-    def send(self, command: str, wait: float = 1.0, quiet: bool = False) -> list[str]:
-        self.ser.write((command.rstrip("\r\n") + "\n").encode())
-        self.ser.flush()
-        lines: list[str] = []
-        deadline = time.time() + wait
-        while time.time() < deadline:
-            if not self._fill(min(0.25, max(0.01, deadline - time.time()))):
-                continue
-            while b"\n" in self.buf:
-                raw, _, rest = self.buf.partition(b"\n")
-                self.buf = bytearray(rest)
-                line = raw.decode("utf-8", "replace").strip("\r")
-                if line.startswith("[rt]"):
-                    lines.append(line[4:].strip())
-                    print(line) if not quiet else None
-        return lines
+    def send(self, command: str, wait: float = 8.0, quiet: bool = False) -> list[str]:
+        _validate(command)
+        if command.split()[0].lower() in ('capture', 'snapshot'):
+            raise ValueError('use Link.capture for binary commands')
+
+        def collect(responses, deadline):
+            lines = []
+            for data in responses:
+                lines.append(data.decode('ascii'))
+                if not quiet:
+                    print('[rt]', lines[-1])
+            return lines
+        return self._transaction(command, wait, collect)
 
     def capture(self, name: str, outdir: str, timeout: float = 20.0) -> str:
-        self.send(f"capture {name}", wait=0.3, quiet=True)
-        head = self._read_until(b">>>\n", timeout)
-        m = WMSHOT_RE.search(head)
-        if not m:
-            raise RuntimeError(f"no WMSHOT marker in {head[:200]!r}")
-        shot, w, h, total = m.group(1).decode(), int(m.group(2)), int(m.group(3)), int(m.group(4))
-        frame = self._read_exact(total, timeout)
-        self._read_until(b"<<<WMEND>>>", timeout)
-        path = _save_frame(frame, shot or name, w, h, outdir)
-        # Drain the trailing "[rt] capture end" line.
-        self._drain(0.4)
-        return path
+        if not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}', name):
+            raise ValueError('invalid capture name')
 
-    def _drain(self, seconds: float) -> None:
-        end = time.time() + seconds
-        while time.time() < end:
-            if not self._fill(0.1):
-                continue
-            self.buf.clear()
+        def receive(responses, deadline):
+            begin = next(responses, b'')
+            if not begin.startswith(b'capture begin '):
+                raise RuntimeError('missing capture begin')
+            header = self._line(deadline)
+            if not header:
+                header = self._line(deadline)
+            match = WMSHOT_RE.fullmatch(header)
+            if not match or header != b'<<<WMSHOT ' + begin.removeprefix(b'capture begin ') + b'>>>':
+                raise RuntimeError('invalid WMSHOT header')
+            shot, width, height, count = match.groups()
+            w, h, size = int(width), int(height), int(count)
+            if (shot != name.encode() or not 0 < w <= 1024 or not 0 < h <= 1024
+                    or size != BMP_HDR_BYTES + ((w + 1) // 2 * 4) * h):
+                raise RuntimeError('invalid capture identity or size')
+            frame = self._exact(size, deadline)
+            trailer = b'\n<<<WMEND>>>\n'
+            if self._exact(len(trailer), deadline) != trailer:
+                raise RuntimeError('invalid capture trailer')
+            expected = f'capture end name={name} crc32={zlib.crc32(frame):08x}'.encode()
+            if list(responses) != [expected]:
+                raise RuntimeError('missing completion or bad capture checksum')
+            return _save_frame(frame, name, w, h, outdir)
+        return self._transaction('capture ' + name, timeout, receive)
+
+
+def _validate(command):
+    if not re.fullmatch(r'[!-~][ -~]{0,234}', command):
+        raise ValueError('expected one printable ASCII command (235 bytes maximum)')
+    verb, _, text = command.partition(' ')
+    if verb.lower() in ('type', 'text') and not 1 <= len(text) <= 199:
+        raise ValueError('type requires 1..199 printable ASCII bytes')
 
 
 def _save_frame(frame: bytes, name: str, w: int, h: int, outdir: str) -> str:
-    """Convert the 16-bit BI_BITFIELDS BMP payload to PNG (or PPM)."""
-    if frame[:2] != b"BM":
-        raise RuntimeError("unexpected capture payload (not BMP)")
-    data_offset = int.from_bytes(frame[10:14], "little")
-    width = int.from_bytes(frame[18:22], "little")
-    height = int.from_bytes(frame[22:26], "little")
-    bpp = int.from_bytes(frame[28:30], "little")
-    if bpp != 16:
-        raise RuntimeError(f"expected 16-bpp capture, got {bpp}")
-    row_bytes = ((width * 16 + 31) // 32) * 4
-    pixels = frame[data_offset:data_offset + row_bytes * height]
-    if len(pixels) < row_bytes * height:
-        raise RuntimeError("short capture payload")
+    """Convert only the exact RGB565 layout emitted by the controller."""
+    width, height = w, h
+    row_bytes = ((width + 1) // 2) * 4
+    size = row_bytes * height
+    expected = struct.pack('<2sI4xIIIIHHIIii8xIII', b'BM', BMP_HDR_BYTES + size,
+                           BMP_HDR_BYTES, 40, w, h, 1, 16, 3, size, 2835, 2835,
+                           0xf800, 0x07e0, 0x001f)
+    if frame[:BMP_HDR_BYTES] != expected or len(frame) != size + BMP_HDR_BYTES:
+        raise RuntimeError('invalid RGB565 BMP layout')
+    pixels = frame[BMP_HDR_BYTES:]
 
     rgb = bytearray(width * height * 3)
     for row in range(height):
@@ -166,44 +218,44 @@ def main() -> int:
     ap.add_argument("-p", "--port", required=True,
                     help="serial port or pyserial URL (socket://host:port)")
     ap.add_argument("-b", "--baud", type=int, default=115200)
-    ap.add_argument("-w", "--wait", type=float, default=1.0,
-                    help="seconds to collect command output (default 1.0)")
+    ap.add_argument("-w", "--wait", type=float, default=8.0,
+                    help="command deadline in seconds (default 8)")
     ap.add_argument("-o", "--outdir", default="shots", help="screenshot directory")
     ap.add_argument("-i", "--interactive", action="store_true")
     ap.add_argument("command", nargs=argparse.REMAINDER,
                     help="controller command + args (e.g. 'nav home')")
     args = ap.parse_args()
 
+    def execute(line, argv=None):
+        _validate(line)
+        parts = argv if argv is not None else line.split()
+        if parts[0].lower() in ('capture', 'snapshot'):
+            capture = argparse.ArgumentParser(prog='rt capture')
+            capture.add_argument('name', nargs='?', default='rt')
+            capture.add_argument('-o', '--outdir', default=args.outdir)
+            opts = capture.parse_args(parts[1:])
+            print('saved:', link.capture(opts.name, opts.outdir))
+        else:
+            link.send(line, wait=args.wait)
+
     link = Link(args.port, args.baud)
     try:
         if args.interactive or not args.command:
-            print("wadamesh remote console — 'help' for commands, Ctrl-D to quit")
             while True:
                 try:
-                    line = input("rt> ").strip()
+                    line = input('rt> ')
+                    if line:
+                        execute(line)
                 except EOFError:
-                    break
-                if not line:
-                    continue
-                if line.split()[0] in ("capture", "snapshot"):
-                    parts = line.split()
-                    name = parts[1] if len(parts) > 1 else "rt"
-                    print("saved:", link.capture(name, args.outdir))
-                else:
-                    link.send(line, wait=args.wait)
-            return 0
-
-        cmd = " ".join(args.command).strip()
-        if not cmd:
-            ap.error("no command given")
-        if cmd.split()[0] in ("capture", "snapshot"):
-            parts = cmd.split()
-            name = parts[1] if len(parts) > 1 else "rt"
-            print("saved:", link.capture(name, args.outdir))
+                    return 0
+                except (RuntimeError, ValueError, TimeoutError) as error:
+                    print(f'rt: {error}', file=sys.stderr)
         else:
-            lines = link.send(cmd, wait=args.wait, quiet=False)
-            return 0 if lines else 2
+            execute(' '.join(args.command), args.command)
         return 0
+    except (RuntimeError, ValueError, OSError) as error:
+        print(f'rt: {error}', file=sys.stderr)
+        return 2
     finally:
         link.close()
 
